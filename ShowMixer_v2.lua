@@ -275,15 +275,26 @@ ShowMixer.core.file_exists = function(path)
     return exists
 end
 
+-- Folder check: io.open can't open a folder on Windows, so file_exists is always false there for one.
+ShowMixer.core.dir_exists = function(path)
+    if not path then return false end
+    if utils.file_info then
+        local info = utils.file_info(path)
+        return info ~= nil and info.is_dir == true
+    end
+    return ShowMixer.core.file_exists(path)
+end
+
 -- Create directory
 ShowMixer.core.create_directory = function(path)
-    if ShowMixer.core.file_exists(path) then return true end
+    -- (On Windows this used to run cmd's mkdir on every save, and failed once the folder existed.)
+    if ShowMixer.core.dir_exists(path) then return true end
     
     -- No shell: the path goes to mkdir as one argument, so odd names can't run commands.
     local is_windows = package.config:sub(1, 1) == "\\"
     local args = is_windows and { "cmd", "/d", "/c", "mkdir", path } or { "mkdir", "-p", path }
     local res = mp.command_native({ name = "subprocess", args = args, playback_only = false, capture_stderr = true })
-    return ShowMixer.core.file_exists(path) or (res ~= nil and res.status == 0)
+    return ShowMixer.core.dir_exists(path) or (res ~= nil and res.status == 0)
 end
 
 -- Lists a folder without a shell (works on Windows too). filter: "files", "dirs" or nil for all.
@@ -374,7 +385,7 @@ end
 ShowMixer.playlist = {}
 
 ShowMixer.playlist.scan_directory = function(directory, recursive)
-    if not directory or not ShowMixer.core.file_exists(directory) then
+    if not directory or not ShowMixer.core.dir_exists(directory) then
         return {}
     end
     
@@ -477,7 +488,12 @@ ShowMixer.skip.check_and_skip = function(prev_played, watched)
     local current_file = mp.get_property("path")
     if not current_file then return end
     
-    if ShowMixer.skip.should_skip(current_file, prev_played, watched) then
+    -- The last (or only) file with no playlist loop: playlist-next would do nothing and it plays on,
+    -- so it isn't skipped (and keeps its play count and its place as the current episode).
+    local count = mp.get_property_number("playlist-count", 0)
+    local pos = mp.get_property_number("playlist-pos", -1)
+    local has_next = pos + 1 < count or mp.get_property("loop-playlist", "no") ~= "no"
+    if has_next and ShowMixer.skip.should_skip(current_file, prev_played, watched) then
         -- A skipped file wasn't watched: undo this load's play count, time and watch position,
         -- and stop the watch timer recording it while it unloads.
         local history = state.episode_history[current_file]
@@ -933,7 +949,22 @@ ShowMixer.data.save_all = function()
 end
 
 ShowMixer.data.load_all = function()
-    local data = ShowMixer.data.load_json(ShowMixer.data.paths.settings)
+    local path = ShowMixer.data.paths.settings
+    local data = ShowMixer.data.load_json(path)
+    if type(data) ~= "table" and ShowMixer.core.file_exists(path) then
+        -- Unreadable (cut short by a crash mid-save, or a bad hand edit): the next save would write an empty
+        -- history over it. Keep it aside and start from the newest backup instead.
+        local aside = path .. ".unreadable_" .. os.date("%Y%m%d_%H%M%S")
+        os.rename(path, aside)
+        ShowMixer.core.log("warn", "Data file unreadable, kept as " .. aside, "DataManager")
+        local backup_dir = utils.join_path(config_path, "backups")
+        local latest = ShowMixer.core.list_backups(backup_dir)[1]
+        data = latest and ShowMixer.data.load_json(utils.join_path(backup_dir, latest)) or nil
+        if type(data) ~= "table" then data = nil end
+        -- Shown by init in place of the "loaded" message, which would cover it straight away.
+        state.load_warning = latest and data and ("ShowMixer: data file unreadable, restored backup " .. latest)
+            or "ShowMixer: data file unreadable, starting fresh (old file kept)"
+    end
     if data then
         if data.episode_history then
             state.episode_history = data.episode_history
@@ -2328,7 +2359,9 @@ ShowMixer.core.init = function()
     
     ShowMixer.core.log("info", "ShowMixer initialization complete", "Core")
     
-    if opts.show_osd_messages then
+    if state.load_warning then
+        mp.osd_message(state.load_warning, opts.osd_duration * 2)
+    elseif opts.show_osd_messages then
         mp.osd_message(string.format("ShowMixer %s loaded! Press '%s' for menu", SCRIPT_VERSION, opts.menu_key), 3)
     end
 end
