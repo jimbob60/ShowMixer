@@ -4,6 +4,9 @@
 
 set -e
 
+# Run from this script's own folder, so the copies work from anywhere
+cd "$(dirname "$0")"
+
 echo "🎬 ShowMixer v1.0.0 Installation Script"
 echo "========================================"
 

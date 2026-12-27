@@ -1,4 +1,7 @@
 @echo off
+chcp 65001 >nul
+REM Run from this script's own folder, so the copies work from anywhere
+cd /d "%~dp0"
 REM ShowMixer v1.0.0 Windows Installation Script
 REM Automatically installs ShowMixer to the correct MPV directory
 

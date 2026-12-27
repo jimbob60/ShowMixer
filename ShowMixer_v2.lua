@@ -274,8 +274,26 @@ end
 ShowMixer.core.create_directory = function(path)
     if ShowMixer.core.file_exists(path) then return true end
     
-    local success = os.execute('mkdir "' .. path .. '" 2>/dev/null || mkdir -p "' .. path .. '" 2>/dev/null')
-    return success == 0
+    -- No shell: the path goes to mkdir as one argument, so odd names can't run commands.
+    local is_windows = package.config:sub(1, 1) == "\\"
+    local args = is_windows and { "cmd", "/d", "/c", "mkdir", path } or { "mkdir", "-p", path }
+    local res = mp.command_native({ name = "subprocess", args = args, playback_only = false, capture_stderr = true })
+    return ShowMixer.core.file_exists(path) or (res ~= nil and res.status == 0)
+end
+
+-- Lists a folder without a shell (works on Windows too). filter: "files", "dirs" or nil for all.
+ShowMixer.core.list_dir = function(dir, filter)
+    return utils.readdir(dir, filter) or {}
+end
+
+-- Backup files in the backups folder, newest first (names carry the date, so a reverse sort works).
+ShowMixer.core.list_backups = function(backup_dir)
+    local list = {}
+    for _, f in ipairs(ShowMixer.core.list_dir(backup_dir, "files")) do
+        if f:match("^backup_.*%.json$") then table.insert(list, f) end
+    end
+    table.sort(list, function(a, b) return a > b end)
+    return list
 end
 
 -- ============================================================================
@@ -359,20 +377,17 @@ ShowMixer.playlist.scan_directory = function(directory, recursive)
     local function scan_dir(dir, depth)
         if depth > opts.max_search_depth then return end
         
-        local handle = io.popen('ls "' .. dir .. '" 2>/dev/null')
-        if not handle then return end
-        
-        for file in handle:lines() do
-            local full_path = utils.join_path(dir, file)
+        for _, file in ipairs(ShowMixer.core.list_dir(dir, "files")) do
             local ext = file:match("%.([^%.]+)$")
-            
             if ext and extensions[ext:lower()] then
-                table.insert(episodes, full_path)
-            elseif recursive and ShowMixer.core.file_exists(full_path) and file ~= "." and file ~= ".." then
-                scan_dir(full_path, depth + 1)
+                table.insert(episodes, utils.join_path(dir, file))
             end
         end
-        handle:close()
+        if recursive then
+            for _, sub in ipairs(ShowMixer.core.list_dir(dir, "dirs")) do
+                scan_dir(utils.join_path(dir, sub), depth + 1)
+            end
+        end
     end
     
     scan_dir(directory, 0)
@@ -1708,14 +1723,7 @@ ShowMixer.export.cleanup_old_backups = function()
     local backup_dir = utils.join_path(config_path, "backups")
     local max_backups = opts.max_backups or 5
     
-    local handle = io.popen('ls "' .. backup_dir .. '" 2>/dev/null | grep "backup_.*\\.json" | sort -r')
-    if not handle then return end
-    
-    local backup_files = {}
-    for file in handle:lines() do
-        table.insert(backup_files, file)
-    end
-    handle:close()
+    local backup_files = ShowMixer.core.list_backups(backup_dir)
     
     for i = max_backups + 1, #backup_files do
         local file_to_delete = utils.join_path(backup_dir, backup_files[i])
@@ -1961,13 +1969,15 @@ ShowMixer.subtitle.search_directory = function(directory, filename)
     local found_subtitles = {}
     local base_name = filename:match("(.+)%.[^%.]+$") or filename
     
-    local handle = io.popen('find "' .. directory .. '" -name "*' .. base_name .. '*" -name "*.srt" -o -name "*.ass" -o -name "*.vtt" 2>/dev/null')
-    if not handle then return found_subtitles end
-    
-    for subtitle_file in handle:lines() do
-        table.insert(found_subtitles, subtitle_file)
+    -- Only subtitles whose name contains this episode's name (plain text match, no patterns).
+    local wanted = base_name:lower()
+    for _, file in ipairs(ShowMixer.core.list_dir(directory, "files")) do
+        local lower = file:lower()
+        local ext = lower:match("%.([^%.]+)$")
+        if (ext == "srt" or ext == "ass" or ext == "vtt") and lower:find(wanted, 1, true) then
+            table.insert(found_subtitles, utils.join_path(directory, file))
+        end
     end
-    handle:close()
     
     return found_subtitles
 end
@@ -2063,12 +2073,8 @@ ShowMixer.error.handle_data_corruption = function()
     ShowMixer.core.log("error", "Data corruption detected, attempting recovery", "ErrorHandler")
     
     local backup_dir = utils.join_path(config_path, "backups")
-    local handle = io.popen('ls "' .. backup_dir .. '" 2>/dev/null | grep "backup_.*\\.json" | sort -r | head -1')
-    
-    if handle then
-        local latest_backup = handle:read("*line")
-        handle:close()
-        
+    do
+        local latest_backup = ShowMixer.core.list_backups(backup_dir)[1]
         if latest_backup then
             local backup_path = utils.join_path(backup_dir, latest_backup)
             if ShowMixer.import.from_file(backup_path) then
@@ -2236,4 +2242,4 @@ end)
 ShowMixer.core.init()
 
 -- Export module for debugging/development
-return ShowMixer
+return ShowMixer
