@@ -330,6 +330,8 @@ ShowMixer.core.detect_show = function(filepath)
                 episode = tonumber(episode),
                 title = title and ShowMixer.core.normalize_show_name(title) or "",
                 confidence = confidence,
+                -- Shows are keyed by their normalized name: different shows can share an abbreviation.
+                id = show_name:lower(),
                 abbreviation = ShowMixer.core.generate_abbreviation(show_name)
             }
         end
@@ -443,14 +445,14 @@ state.skip_stats = {
     last_skip_time = 0
 }
 
-ShowMixer.skip.should_skip = function(episode)
+ShowMixer.skip.should_skip = function(episode, last_played)
     if not episode or not opts.auto_skip_recent then return false end
     
     local history = state.episode_history[episode]
     if not history then return false end
     
     local current_time = os.time()
-    local time_since = current_time - (history.last_played or 0)
+    local time_since = current_time - (last_played or history.last_played or 0)
     
     if time_since < (opts.cooldown_episodes * 3600) then
         local watch_percentage = (history.watch_time or 0) / (history.duration or 1) * 100
@@ -460,11 +462,17 @@ ShowMixer.skip.should_skip = function(episode)
     return false
 end
 
-ShowMixer.skip.check_and_skip = function()
+ShowMixer.skip.check_and_skip = function(prev_played)
     local current_file = mp.get_property("path")
     if not current_file then return end
     
-    if ShowMixer.skip.should_skip(current_file) then
+    if ShowMixer.skip.should_skip(current_file, prev_played) then
+        -- A skipped file wasn't watched: undo this load's play count and time.
+        local history = state.episode_history[current_file]
+        if history and prev_played then
+            history.last_played = prev_played
+            history.play_count = math.max(0, (history.play_count or 1) - 1)
+        end
         state.skip_stats.consecutive_skips = state.skip_stats.consecutive_skips + 1
         state.skip_stats.total_skips = state.skip_stats.total_skips + 1
         state.skip_stats.last_skip_time = os.time()
@@ -481,6 +489,15 @@ ShowMixer.skip.check_and_skip = function()
         end
     else
         state.skip_stats.consecutive_skips = 0
+    end
+end
+
+-- playback-restart also fires after every seek, so only the first one after a file loads counts.
+ShowMixer.skip.on_playback_restart = function()
+    local pending = state.skip_pending
+    state.skip_pending = nil
+    if pending and opts.auto_skip_recent and mp.get_property("path") == pending.path then
+        ShowMixer.skip.check_and_skip(pending.prev_played)
     end
 end
 
@@ -553,18 +570,24 @@ ShowMixer.shuffle.weighted = function(episodes)
         table.insert(weighted, {episode = episode, weight = weight})
     end
     
-    table.sort(weighted, function(a, b) return a.weight > b.weight end)
+    -- Weighted random order: each item draws random^(1/weight), so heavier items tend to come first
+    -- but every order stays possible (a plain shuffle afterwards would throw the weights away).
+    for _, item in ipairs(weighted) do
+        item.key = math.random() ^ (1 / math.max(item.weight, 0.01))
+    end
+    table.sort(weighted, function(a, b) return a.key > b.key end)
     
     local result = {}
     for _, item in ipairs(weighted) do
         table.insert(result, item.episode)
     end
     
-    return ShowMixer.shuffle.array(result)
+    state.shuffle_count = state.shuffle_count + 1
+    return result
 end
 
-ShowMixer.shuffle.season_distribute = function(episodes)
-    if not episodes or #episodes <= 1 or not opts.season_spread then
+ShowMixer.shuffle.season_distribute = function(episodes, force)
+    if not episodes or #episodes <= 1 or not (opts.season_spread or force) then
         return ShowMixer.shuffle.array(episodes)
     end
     
@@ -589,7 +612,7 @@ ShowMixer.shuffle.season_distribute = function(episodes)
     local season_indices = {}
     
     for season, ep_list in pairs(seasons) do
-        ShowMixer.shuffle.array(ep_list)
+        seasons[season] = ShowMixer.shuffle.array(ep_list)
         season_indices[season] = 1
     end
     
@@ -648,6 +671,13 @@ ShowMixer.menu.display = function()
     
     local display_text = table.concat(menu_text, "\n")
     mp.osd_message(display_text, opts.menu_timeout)
+    
+    -- Close the menu when its message times out, so it doesn't keep the arrow keys while hidden.
+    if menu_state.timeout_timer then menu_state.timeout_timer:kill() end
+    menu_state.timeout_timer = mp.add_timeout(opts.menu_timeout, function()
+        menu_state.timeout_timer = nil
+        ShowMixer.menu.close()
+    end)
 end
 
 ShowMixer.menu.show_main = function()
@@ -843,6 +873,9 @@ ShowMixer.data.load_json = function(filepath)
     return success and data or nil
 end
 
+-- Settings the menu can toggle; they are saved with the data so a toggle lasts past a restart.
+ShowMixer.data.saved_settings = {"auto_skip_recent", "season_spread", "auto_save_playlists", "show_osd_messages", "debug", "time_management", "multi_show_mode"}
+
 ShowMixer.data.save_all = function()
     if not opts.auto_save then return end
     
@@ -856,9 +889,13 @@ ShowMixer.data.save_all = function()
             export_count = state.export_count,
             script_start_time = state.script_start_time
         },
+        settings = {},
         version = SCRIPT_VERSION,
         last_save = os.time()
     }
+    for _, key in ipairs(ShowMixer.data.saved_settings) do
+        save_data.settings[key] = opts[key]
+    end
     
     ShowMixer.data.save_json(ShowMixer.data.paths.settings, save_data)
     ShowMixer.core.log("info", "Data saved successfully", "DataManager")
@@ -875,6 +912,11 @@ ShowMixer.data.load_all = function()
         end
         if data.custom_tags then
             state.custom_tags = data.custom_tags
+        end
+        if type(data.settings) == "table" then
+            for _, key in ipairs(ShowMixer.data.saved_settings) do
+                if type(data.settings[key]) == type(opts[key]) then opts[key] = data.settings[key] end
+            end
         end
         if data.script_stats then
             state.shuffle_count = data.script_stats.shuffle_count or 0
@@ -999,14 +1041,17 @@ ShowMixer.multishow.detect_all_shows = function(episodes)
     for _, episode in ipairs(episodes) do
         local show_info = ShowMixer.core.detect_show(episode)
         if show_info then
-            local show_id = show_info.abbreviation
+            local show_id = show_info.id
             if not shows[show_id] then
                 shows[show_id] = {
                     name = show_info.show_name,
                     episodes = {},
                     count = 0
                 }
-                state.shows_database[show_id] = shows[show_id]
+                -- Don't overwrite a saved entry (and its subtitle preferences) with this scan's episode list.
+                if not state.shows_database[show_id] then
+                    state.shows_database[show_id] = {name = show_info.show_name, episodes = {}, count = 0, first_seen = os.time()}
+                end
             end
             table.insert(shows[show_id].episodes, episode)
             shows[show_id].count = shows[show_id].count + 1
@@ -1021,6 +1066,14 @@ ShowMixer.multishow.distribute_equal = function(episodes)
     end
     
     local shows = ShowMixer.multishow.detect_all_shows(episodes)
+    -- Files with no detected show still go in the mix, as a group of their own.
+    local unknown = {}
+    for _, episode in ipairs(episodes) do
+        if not ShowMixer.core.detect_show(episode) then table.insert(unknown, episode) end
+    end
+    if #unknown > 0 then
+        shows["\0unknown"] = {name = "Other", episodes = unknown, count = #unknown}
+    end
     local show_keys = {}
     for show_id in pairs(shows) do
         table.insert(show_keys, show_id)
@@ -1034,42 +1087,45 @@ ShowMixer.multishow.distribute_equal = function(episodes)
     local show_indices = {}
     
     for _, show_id in ipairs(show_keys) do
-        ShowMixer.shuffle.array(shows[show_id].episodes)
+        shows[show_id].episodes = ShowMixer.shuffle.array(shows[show_id].episodes)
         show_indices[show_id] = 1
     end
     
-    local total_episodes = #episodes
-    local added = 0
-    local show_cycle_index = 1
+    -- Round-robin over the shows. The consecutive limit only passes a show's turn to the next show
+    -- (no episode is dropped), and it is counted here, apart from what is playing now.
+    local limit = opts.max_consecutive_same_show or 2
+    local last_show, run = nil, 0
+    local cycle = 1
+    local function take(show_id)
+        table.insert(distributed, shows[show_id].episodes[show_indices[show_id]])
+        show_indices[show_id] = show_indices[show_id] + 1
+        run = (show_id == last_show) and run + 1 or 1
+        last_show = show_id
+    end
     
-    while added < total_episodes do
-        local show_id = show_keys[show_cycle_index]
-        local show_data = shows[show_id]
-        local idx = show_indices[show_id]
-        
-        if idx <= #show_data.episodes then
-            local episode = show_data.episodes[idx]
-            
-            if ShowMixer.multishow.can_add_episode(episode, show_id) then
-                table.insert(distributed, episode)
-                ShowMixer.multishow.track_consecutive(show_id)
-                show_indices[show_id] = idx + 1
-                added = added + 1
-            else
-                show_indices[show_id] = idx + 1
-            end
-        end
-        
-        show_cycle_index = (show_cycle_index % #show_keys) + 1
-        
-        local all_exhausted = true
-        for _, show_id in ipairs(show_keys) do
-            if show_indices[show_id] <= #shows[show_id].episodes then
-                all_exhausted = false
+    while true do
+        local placed = false
+        for step = 0, #show_keys - 1 do
+            local i = (cycle + step - 1) % #show_keys + 1
+            local show_id = show_keys[i]
+            if show_indices[show_id] <= #shows[show_id].episodes and (show_id ~= last_show or run < limit) then
+                take(show_id)
+                cycle = i % #show_keys + 1
+                placed = true
                 break
             end
         end
-        if all_exhausted then break end
+        if not placed then
+            -- Only the show at its limit has episodes left: they still go on the end.
+            for _, show_id in ipairs(show_keys) do
+                if show_indices[show_id] <= #shows[show_id].episodes then
+                    take(show_id)
+                    placed = true
+                    break
+                end
+            end
+        end
+        if not placed then break end
     end
     
     return distributed
@@ -1143,7 +1199,8 @@ ShowMixer.time.get_episode_duration = function(filepath)
         return state.episode_durations[filepath]
     end
     
-    local duration = mp.get_property_number("duration")
+    -- mpv's duration is the playing file's, so it only answers for that path.
+    local duration = mp.get_property("path") == filepath and mp.get_property_number("duration")
     if duration and duration > 0 then
         state.episode_durations[filepath] = duration
         return duration
@@ -1253,6 +1310,9 @@ end
 -- ============================================================================
 
 ShowMixer.core.on_file_loaded = function()
+    -- A file that isn't a detected episode must not keep the last one's ratings, tags and watch time.
+    state.current_episode = nil
+    state.skip_pending = nil
     local filepath = mp.get_property("path")
     if not filepath then return end
     
@@ -1260,18 +1320,20 @@ ShowMixer.core.on_file_loaded = function()
     if show_info then
         state.current_episode = filepath
         state.current_show.name = show_info.show_name
-        state.current_show.id = show_info.abbreviation
+        state.current_show.id = show_info.id
         
         if not state.episode_history[filepath] then
             state.episode_history[filepath] = {play_count = 0, last_played = 0}
         end
         
+        -- The skip check needs when it was played before this load, not now.
+        local prev_played = state.episode_history[filepath].last_played or 0
         state.episode_history[filepath].play_count = 
             (state.episode_history[filepath].play_count or 0) + 1
         state.episode_history[filepath].last_played = os.time()
         
-        if not state.shows_database[show_info.abbreviation] then
-            state.shows_database[show_info.abbreviation] = {
+        if not state.shows_database[show_info.id] then
+            state.shows_database[show_info.id] = {
                 name = show_info.show_name,
                 episodes = {},
                 count = 0,
@@ -1279,7 +1341,7 @@ ShowMixer.core.on_file_loaded = function()
             }
         end
         
-        ShowMixer.multishow.track_consecutive(show_info.abbreviation)
+        ShowMixer.multishow.track_consecutive(show_info.id)
         
         if opts.time_management then
             state.session_data.current_episode_start = os.time()
@@ -1291,12 +1353,13 @@ ShowMixer.core.on_file_loaded = function()
         end
         
         if opts.auto_skip_recent then
-            mp.register_event("playback-restart", ShowMixer.skip.check_and_skip)
+            -- Checked once, when this file starts playing (the handler is registered once, below).
+            state.skip_pending = {path = filepath, prev_played = prev_played}
         end
         
         if opts.auto_subtitle then
             ShowMixer.subtitle.auto_load(filepath)
-            ShowMixer.subtitle.set_preferences(show_info.abbreviation)
+            ShowMixer.subtitle.set_preferences(show_info.id)
         end
         
         ShowMixer.core.log("info", "Show detected: " .. show_info.show_name, "ShowDetection")
@@ -1374,19 +1437,18 @@ ShowMixer.menu.select = function()
     
     -- Handle actions
     if item.action then
-        if item.action == "quick_shuffle" or item.action == "smart_shuffle" then
+        if item.action == "quick_shuffle" then
             ShowMixer.menu.close()
             ShowMixer.core.quick_shuffle()
+        elseif item.action == "smart_shuffle" then
+            ShowMixer.menu.close()
+            ShowMixer.core.quick_shuffle("smart")
         elseif item.action == "season_shuffle" then
             ShowMixer.menu.close()
-            opts.season_spread = true
-            ShowMixer.core.quick_shuffle()
+            ShowMixer.core.quick_shuffle("season")
         elseif item.action == "weighted_shuffle" then
             ShowMixer.menu.close()
-            local old_spread = opts.season_spread
-            opts.season_spread = false
-            ShowMixer.core.quick_shuffle()
-            opts.season_spread = old_spread
+            ShowMixer.core.quick_shuffle("weighted")
         elseif item.action == "toggle_auto_skip" then
             opts.auto_skip_recent = not opts.auto_skip_recent
             ShowMixer.menu.show_shuffle()
@@ -1410,6 +1472,7 @@ ShowMixer.menu.select = function()
             if opts.time_management and opts.session_time_limit > 0 then
                 ShowMixer.time.start_session(opts.session_time_limit)
             end
+            ShowMixer.core.sync_timers()
             ShowMixer.menu.show_settings()
         elseif item.action == "toggle_multi_show" then
             opts.multi_show_mode = not opts.multi_show_mode
@@ -1463,8 +1526,13 @@ ShowMixer.menu.select = function()
 end
 
 ShowMixer.menu.close = function()
+    if menu_state.timeout_timer then
+        menu_state.timeout_timer:kill()
+        menu_state.timeout_timer = nil
+    end
     menu_state.active = false
     mp.osd_message("", 0.1)
+    ShowMixer.input.sync()
 end
 
 ShowMixer.menu.toggle = function()
@@ -1472,6 +1540,7 @@ ShowMixer.menu.toggle = function()
         ShowMixer.menu.close()
     else
         menu_state.active = true
+        ShowMixer.input.sync()
         ShowMixer.menu.show_main()
     end
 end
@@ -1480,7 +1549,9 @@ end
 -- CORE FUNCTIONALITY
 -- ============================================================================
 
-ShowMixer.core.quick_shuffle = function()
+-- mode: nil uses the settings (multi-show, season spread, smart); "smart", "season" or "weighted" picks one.
+ShowMixer.core.quick_shuffle = function(mode)
+    if type(mode) ~= "string" then mode = nil end
     local playlist_count = mp.get_property_number("playlist-count", 0)
     if playlist_count <= 1 then
         mp.osd_message("Need more episodes to shuffle", opts.osd_duration)
@@ -1496,7 +1567,13 @@ ShowMixer.core.quick_shuffle = function()
     end
     
     local shuffled
-    if opts.multi_show_mode then
+    if mode == "smart" then
+        shuffled = ShowMixer.shuffle.smart(episodes)
+    elseif mode == "season" then
+        shuffled = ShowMixer.shuffle.season_distribute(episodes, true)
+    elseif mode == "weighted" then
+        shuffled = ShowMixer.shuffle.weighted(episodes)
+    elseif opts.multi_show_mode then
         shuffled = ShowMixer.multishow.distribute_equal(episodes)
     elseif opts.season_spread then
         shuffled = ShowMixer.shuffle.season_distribute(episodes)
@@ -1509,9 +1586,16 @@ ShowMixer.core.quick_shuffle = function()
         mp.osd_message(string.format("Time-fitted %d episodes for %d minutes", #shuffled, opts.available_time), opts.osd_duration)
     end
     
+    -- playlist-clear keeps the playing file, so it stays first and isn't appended a second time.
+    local pos = mp.get_property_number("playlist-pos", -1)
+    local playing = pos >= 0 and mp.get_property(string.format("playlist/%d/filename", pos)) or nil
     mp.command("playlist-clear")
     for _, episode in ipairs(shuffled) do
-        mp.commandv("loadfile", episode, "append")
+        if playing and episode == playing then
+            playing = nil
+        else
+            mp.commandv("loadfile", episode, "append-play")
+        end
     end
     
     if opts.auto_save_playlists then
@@ -1605,6 +1689,7 @@ ShowMixer.rating.start_interface = function()
     state.current_rating = state.episode_history[state.current_episode] and 
                           state.episode_history[state.current_episode].rating or 3
     
+    ShowMixer.input.sync()
     ShowMixer.rating.display()
 end
 
@@ -1625,6 +1710,13 @@ Rate this episode:
 Enter to save, Esc to cancel]], stars)
     
     mp.osd_message(rating_text, 30)
+    -- Give the keys back when the prompt times out.
+    if state.rating_timer then state.rating_timer:kill() end
+    state.rating_timer = mp.add_timeout(30, function()
+        state.rating_timer = nil
+        state.rating_mode_active = false
+        ShowMixer.input.sync()
+    end)
 end
 
 ShowMixer.rating.update = function(delta)
@@ -1639,6 +1731,8 @@ ShowMixer.rating.save = function()
     
     ShowMixer.rating.set(state.current_episode, state.current_rating)
     state.rating_mode_active = false
+    if state.rating_timer then state.rating_timer:kill(); state.rating_timer = nil end
+    ShowMixer.input.sync()
     
     mp.osd_message(string.format("Rated: %s", string.rep("⭐", state.current_rating)), opts.osd_duration)
     ShowMixer.data.save_all()
@@ -1648,6 +1742,8 @@ ShowMixer.rating.cancel = function()
     if not state.rating_mode_active then return end
     
     state.rating_mode_active = false
+    if state.rating_timer then state.rating_timer:kill(); state.rating_timer = nil end
+    ShowMixer.input.sync()
     mp.osd_message("Rating cancelled", opts.osd_duration)
 end
 
@@ -2126,12 +2222,31 @@ end
 -- INITIALIZATION
 -- ============================================================================
 
+-- Periodic timers, kept so a setting toggled later can start or stop them.
+ShowMixer.core.timers = {}
+ShowMixer.core.sync_timers = function()
+    local timers = ShowMixer.core.timers
+    local function want(name, on, interval, fn)
+        if on and not timers[name] then
+            timers[name] = mp.add_periodic_timer(interval, fn)
+        elseif not on and timers[name] then
+            timers[name]:kill()
+            timers[name] = nil
+        end
+    end
+    want("backup", opts.backup_on_changes and opts.auto_backup_interval > 0, opts.auto_backup_interval * 60, ShowMixer.export.create_backup)
+    want("session", opts.time_management, 30, ShowMixer.time.check_session_limit)
+    want("watch", opts.time_management, 10, ShowMixer.time.update_watch_time)
+    want("memory", opts.performance_mode, opts.memory_cleanup_interval or 300, ShowMixer.performance.optimize_memory)
+end
+
 ShowMixer.core.init = function()
     ShowMixer.core.log("info", string.format("ShowMixer %s starting...", SCRIPT_VERSION), "Core")
     
     ShowMixer.core.create_directory(config_path)
     ShowMixer.config.validate()
     ShowMixer.data.load_all()
+    ShowMixer.config.validate()
     
     menu_state.active = false
     
@@ -2158,18 +2273,7 @@ ShowMixer.core.init = function()
         }
     end
     
-    if opts.backup_on_changes and opts.auto_backup_interval > 0 then
-        mp.add_periodic_timer(opts.auto_backup_interval * 60, ShowMixer.export.create_backup)
-    end
-    
-    if opts.time_management then
-        mp.add_periodic_timer(30, ShowMixer.time.check_session_limit)
-        mp.add_periodic_timer(10, ShowMixer.time.update_watch_time)
-    end
-    
-    if opts.performance_mode then
-        mp.add_periodic_timer(opts.memory_cleanup_interval or 300, ShowMixer.performance.optimize_memory)
-    end
+    ShowMixer.core.sync_timers()
     
     local current_file = mp.get_property("path")
     if current_file then
@@ -2190,6 +2294,7 @@ end
 -- Register MPV event handlers
 mp.register_event("file-loaded", ShowMixer.core.on_file_loaded)
 mp.register_event("shutdown", ShowMixer.core.on_shutdown)
+mp.register_event("playback-restart", ShowMixer.skip.on_playback_restart)
 
 -- Register key bindings
 mp.add_key_binding(opts.menu_key, "showmixer-menu", ShowMixer.menu.toggle)
@@ -2204,35 +2309,42 @@ mp.add_key_binding(opts.notes_key, "showmixer-notes", function()
     end
 end)
 
--- Menu navigation
-mp.add_key_binding("UP", "showmixer-menu-up", ShowMixer.menu.up)
-mp.add_key_binding("DOWN", "showmixer-menu-down", ShowMixer.menu.down)
-mp.add_key_binding("ENTER", "showmixer-enter", function()
-    if state.rating_mode_active then
-        ShowMixer.rating.save()
-    elseif menu_state.active then
-        ShowMixer.menu.select()
+-- Menu and rating keys: forced bindings only while the menu or the rating prompt is open,
+-- so the arrows, Enter and Esc keep doing their usual mpv jobs the rest of the time.
+ShowMixer.input = {bound = {}}
+ShowMixer.input.keys = {
+    {"UP", "showmixer-menu-up", function() ShowMixer.menu.up() end, "menu", {repeatable = true}},
+    {"DOWN", "showmixer-menu-down", function() ShowMixer.menu.down() end, "menu", {repeatable = true}},
+    {"LEFT", "showmixer-rating-down", function() ShowMixer.rating.update(-1) end, "rating"},
+    {"RIGHT", "showmixer-rating-up", function() ShowMixer.rating.update(1) end, "rating"},
+    {"ENTER", "showmixer-enter", function()
+        if state.rating_mode_active then
+            ShowMixer.rating.save()
+        elseif menu_state.active then
+            ShowMixer.menu.select()
+        end
+    end, "any"},
+    {"ESC", "showmixer-escape", function()
+        if state.rating_mode_active then
+            ShowMixer.rating.cancel()
+        elseif menu_state.active then
+            ShowMixer.menu.close()
+        end
+    end, "any"},
+}
+ShowMixer.input.sync = function()
+    local menu_on, rating_on = menu_state.active, state.rating_mode_active
+    for _, k in ipairs(ShowMixer.input.keys) do
+        local want = (k[4] == "menu" and menu_on) or (k[4] == "rating" and rating_on) or (k[4] == "any" and (menu_on or rating_on))
+        if want and not ShowMixer.input.bound[k[2]] then
+            mp.add_forced_key_binding(k[1], k[2], k[3], k[5])
+            ShowMixer.input.bound[k[2]] = true
+        elseif not want and ShowMixer.input.bound[k[2]] then
+            mp.remove_key_binding(k[2])
+            ShowMixer.input.bound[k[2]] = nil
+        end
     end
-end)
-mp.add_key_binding("ESC", "showmixer-escape", function()
-    if state.rating_mode_active then
-        ShowMixer.rating.cancel()
-    elseif menu_state.active then
-        ShowMixer.menu.close()
-    end
-end)
-
--- Rating interface
-mp.add_key_binding("LEFT", "showmixer-rating-down", function() 
-    if state.rating_mode_active then
-        ShowMixer.rating.update(-1) 
-    end
-end)
-mp.add_key_binding("RIGHT", "showmixer-rating-up", function() 
-    if state.rating_mode_active then
-        ShowMixer.rating.update(1) 
-    end
-end)
+end
 
 -- ============================================================================
 -- SCRIPT STARTUP
