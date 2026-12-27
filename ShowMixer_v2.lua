@@ -221,7 +221,12 @@ ShowMixer.core.get_config_path = function()
     elseif os.getenv("APPDATA") then
         config_dir = utils.join_path(os.getenv("APPDATA"), "mpv")
     elseif os.getenv("HOME") then
-        config_dir = utils.join_path(os.getenv("HOME"), ".config", "mpv")
+        -- mpv's join_path takes two paths; a third is ignored.
+        config_dir = utils.join_path(utils.join_path(os.getenv("HOME"), ".config"), "mpv")
+        -- Older versions saved to ~/.config/ShowMixer_data by mistake: keep using it if that's where the data is.
+        local legacy = utils.join_path(utils.join_path(os.getenv("HOME"), ".config"), "ShowMixer_data")
+        local function has(dir) local f = io.open(utils.join_path(dir, "showmixer_settings.json"), "r"); if f then f:close() end; return f ~= nil end
+        if not has(utils.join_path(config_dir, "ShowMixer_data")) and has(legacy) then return legacy end
     else
         config_dir = "."
     end
@@ -306,21 +311,24 @@ ShowMixer.core.detect_show = function(filepath)
     local filename = filepath:match("([^/\\\\]+)$") or filepath
     
     -- Enhanced show detection patterns
+    -- The bare-number patterns (1x02, _1_02) take the first match and a small season and episode,
+    -- so a resolution (1920x1080) or a date (IMG_2020_0101) isn't read as an episode.
     local patterns = {
         {"(.+)[Ss](%d+)[Ee](%d+)(.*)$", 0.95},
         {"(.+)%s+-%s+[Ss](%d+)[Ee](%d+)(.*)$", 0.9}, 
-        {"(.+)%.(%d+)x(%d+)(.*)$", 0.85},
-        {"(.+)%s+(%d+)x(%d+)(.*)$", 0.8},
+        {"(..-)%.(%d+)x(%d+)(.*)$", 0.85, true},
+        {"(..-)%s+(%d+)x(%d+)(.*)$", 0.8, true},
         {"(.+)%s+Season%s+(%d+)%s+Episode%s+(%d+)(.*)$", 0.9},
         {"(.+)%s+s(%d+)e(%d+)(.*)$", 0.85},
-        {"(.+)%-(%d+)x(%d+)(.*)$", 0.8},
-        {"(.+)%[(%d+)x(%d+)%](.*)$", 0.75},
-        {"(.+)_(%d+)_(%d+)(.*)$", 0.7}
+        {"(..-)%-(%d+)x(%d+)(.*)$", 0.8, true},
+        {"(..-)%[(%d+)x(%d+)%](.*)$", 0.75, true},
+        {"(..-)_(%d+)_(%d+)(.*)$", 0.7, true}
     }
     
     for _, pattern_data in ipairs(patterns) do
         local pattern, confidence = pattern_data[1], pattern_data[2]
         local show_name, season, episode, title = filename:match(pattern)
+        if show_name and pattern_data[3] and (#season > 2 or #episode > 3) then show_name = nil end
         if show_name and season and episode then
             show_name = ShowMixer.core.normalize_show_name(show_name)
             
@@ -484,6 +492,8 @@ ShowMixer.skip.check_and_skip = function(prev_played)
             ShowMixer.core.log("info", "Auto-reshuffling due to consecutive skips", "AutoSkip")
             ShowMixer.core.quick_shuffle()
             state.skip_stats.consecutive_skips = 0
+            -- The reshuffle keeps the playing file first, so still move off the one being skipped.
+            mp.command("playlist-next")
         else
             mp.command("playlist-next")
         end
@@ -650,6 +660,9 @@ end
 
 ShowMixer.menu.display = function()
     if not menu_state.active then return end
+    -- A menu that opens on a line that can't be picked (Statistics) starts on the first one that can.
+    local cur = menu_state.items[menu_state.current_index]
+    if not (cur and cur.enabled) then ShowMixer.menu.step(1) end
     
     local menu_text = {}
     table.insert(menu_text, string.format("== %s ==", menu_state.title))
@@ -847,13 +860,19 @@ ShowMixer.data.save_json = function(filepath, data)
     
     ShowMixer.core.create_directory(config_path)
     
+    -- Format first: opening with "w" empties the file, and format_json returns nil on error.
+    local json_str, err = utils.format_json(data)
+    if not json_str then
+        ShowMixer.core.log("error", "Cannot save " .. filepath .. ": " .. tostring(err), "DataManager")
+        return false
+    end
+    
     local file = io.open(filepath, "w")
     if not file then
         ShowMixer.core.log("error", "Cannot write to: " .. filepath, "DataManager")
         return false
     end
     
-    local json_str = utils.format_json(data)
     file:write(json_str)
     file:close()
     
@@ -1375,29 +1394,28 @@ end
 -- MENU NAVIGATION
 -- ============================================================================
 
+-- Moves to the next enabled line in a direction, wrapping round; stays put when no line is enabled.
+ShowMixer.menu.step = function(dir)
+    local n = #menu_state.items
+    local i = menu_state.current_index
+    for _ = 1, n do
+        i = (i - 1 + dir) % n + 1
+        if menu_state.items[i].enabled then
+            menu_state.current_index = i
+            return
+        end
+    end
+end
+
 ShowMixer.menu.up = function()
     if not menu_state.active then return end
-    
-    repeat
-        menu_state.current_index = menu_state.current_index - 1
-        if menu_state.current_index < 1 then
-            menu_state.current_index = #menu_state.items
-        end
-    until menu_state.items[menu_state.current_index].enabled or menu_state.current_index == 1
-    
+    ShowMixer.menu.step(-1)
     ShowMixer.menu.display()
 end
 
 ShowMixer.menu.down = function()
     if not menu_state.active then return end
-    
-    repeat
-        menu_state.current_index = menu_state.current_index + 1
-        if menu_state.current_index > #menu_state.items then
-            menu_state.current_index = 1
-        end
-    until menu_state.items[menu_state.current_index].enabled or menu_state.current_index == #menu_state.items
-    
+    ShowMixer.menu.step(1)
     ShowMixer.menu.display()
 end
 
@@ -1584,6 +1602,13 @@ ShowMixer.core.quick_shuffle = function(mode)
     if opts.time_management and opts.available_time > 0 then
         shuffled = ShowMixer.time.fit_episodes_to_time(shuffled, opts.available_time)
         mp.osd_message(string.format("Time-fitted %d episodes for %d minutes", #shuffled, opts.available_time), opts.osd_duration)
+    end
+    
+    -- Every episode was played recently, or none fits the time: keep the playlist as it is
+    -- instead of clearing it down to the playing file.
+    if #shuffled == 0 then
+        mp.osd_message("No episodes to shuffle right now (all played recently or too long)", opts.osd_duration)
+        return
     end
     
     -- playlist-clear keeps the playing file, so it stays first and isn't appended a second time.
@@ -1802,7 +1827,7 @@ ShowMixer.export.create_backup = function()
     
     local timestamp = os.date("%Y%m%d_%H%M%S")
     local filename = "backup_" .. timestamp .. ".json"
-    local filepath = utils.join_path(config_path, "backups", filename)
+    local filepath = utils.join_path(utils.join_path(config_path, "backups"), filename)
     
     ShowMixer.core.create_directory(utils.join_path(config_path, "backups"))
     
@@ -1879,10 +1904,12 @@ ShowMixer.import.merge_data = function(import_data, overwrite)
     
     if import_data.settings and not overwrite then
         for setting, value in pairs(import_data.settings) do
-            if opts[setting] ~= nil then
+            -- Same type only: a text value in a number setting would break the arithmetic later.
+            if opts[setting] ~= nil and type(value) == type(opts[setting]) then
                 opts[setting] = value
             end
         end
+        ShowMixer.config.validate()
     end
     
     ShowMixer.data.save_all()
@@ -2236,7 +2263,8 @@ ShowMixer.core.sync_timers = function()
     end
     want("backup", opts.backup_on_changes and opts.auto_backup_interval > 0, opts.auto_backup_interval * 60, ShowMixer.export.create_backup)
     want("session", opts.time_management, 30, ShowMixer.time.check_session_limit)
-    want("watch", opts.time_management, 10, ShowMixer.time.update_watch_time)
+    -- Watch time feeds auto-skip and watch status, so it is tracked with or without time management.
+    want("watch", true, 10, ShowMixer.time.update_watch_time)
     want("memory", opts.performance_mode, opts.memory_cleanup_interval or 300, ShowMixer.performance.optimize_memory)
 end
 
@@ -2328,7 +2356,8 @@ ShowMixer.input.keys = {
         if state.rating_mode_active then
             ShowMixer.rating.cancel()
         elseif menu_state.active then
-            ShowMixer.menu.close()
+            -- Back to the main menu from a submenu, close from the main menu.
+            if menu_state.level ~= "main" then ShowMixer.menu.show_main() else ShowMixer.menu.close() end
         end
     end, "any"},
 }
