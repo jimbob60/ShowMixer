@@ -453,7 +453,7 @@ state.skip_stats = {
     last_skip_time = 0
 }
 
-ShowMixer.skip.should_skip = function(episode, last_played)
+ShowMixer.skip.should_skip = function(episode, last_played, watched)
     if not episode or not opts.auto_skip_recent then return false end
     
     local history = state.episode_history[episode]
@@ -463,24 +463,32 @@ ShowMixer.skip.should_skip = function(episode, last_played)
     local time_since = current_time - (last_played or history.last_played or 0)
     
     if time_since < (opts.cooldown_episodes * 3600) then
-        local watch_percentage = (history.watch_time or 0) / (history.duration or 1) * 100
+        -- watched: the watch time and duration from before this load (the 10 s watch timer may already
+        -- have written this load's position, near 0, into the history).
+        watched = watched or history
+        local watch_percentage = (watched.watch_time or 0) / (watched.duration or 1) * 100
         return watch_percentage >= opts.skip_threshold
     end
     
     return false
 end
 
-ShowMixer.skip.check_and_skip = function(prev_played)
+ShowMixer.skip.check_and_skip = function(prev_played, watched)
     local current_file = mp.get_property("path")
     if not current_file then return end
     
-    if ShowMixer.skip.should_skip(current_file, prev_played) then
-        -- A skipped file wasn't watched: undo this load's play count and time.
+    if ShowMixer.skip.should_skip(current_file, prev_played, watched) then
+        -- A skipped file wasn't watched: undo this load's play count, time and watch position,
+        -- and stop the watch timer recording it while it unloads.
         local history = state.episode_history[current_file]
         if history and prev_played then
             history.last_played = prev_played
             history.play_count = math.max(0, (history.play_count or 1) - 1)
         end
+        if history and watched then
+            history.watch_time, history.duration, history.completion_percentage = watched.watch_time, watched.duration, watched.completion_percentage
+        end
+        if state.current_episode == current_file then state.current_episode = nil end
         state.skip_stats.consecutive_skips = state.skip_stats.consecutive_skips + 1
         state.skip_stats.total_skips = state.skip_stats.total_skips + 1
         state.skip_stats.last_skip_time = os.time()
@@ -507,7 +515,7 @@ ShowMixer.skip.on_playback_restart = function()
     local pending = state.skip_pending
     state.skip_pending = nil
     if pending and opts.auto_skip_recent and mp.get_property("path") == pending.path then
-        ShowMixer.skip.check_and_skip(pending.prev_played)
+        ShowMixer.skip.check_and_skip(pending.prev_played, pending.watched)
     end
 end
 
@@ -894,6 +902,9 @@ end
 
 -- Settings the menu can toggle; they are saved with the data so a toggle lasts past a restart.
 ShowMixer.data.saved_settings = {"auto_skip_recent", "season_spread", "auto_save_playlists", "show_osd_messages", "debug", "time_management", "multi_show_mode"}
+-- What the conf file and command line said at startup: a saved toggle only wins while they still say the same.
+ShowMixer.data.conf_settings = {}
+for _, key in ipairs(ShowMixer.data.saved_settings) do ShowMixer.data.conf_settings[key] = opts[key] end
 
 ShowMixer.data.save_all = function()
     if not opts.auto_save then return end
@@ -909,6 +920,7 @@ ShowMixer.data.save_all = function()
             script_start_time = state.script_start_time
         },
         settings = {},
+        conf_settings = ShowMixer.data.conf_settings,
         version = SCRIPT_VERSION,
         last_save = os.time()
     }
@@ -933,8 +945,12 @@ ShowMixer.data.load_all = function()
             state.custom_tags = data.custom_tags
         end
         if type(data.settings) == "table" then
+            -- A menu toggle lasts past a restart, but a value changed since in the conf file or on the
+            -- command line wins (otherwise those edits were ignored for good once the data was saved).
+            local base = type(data.conf_settings) == "table" and data.conf_settings or nil
             for _, key in ipairs(ShowMixer.data.saved_settings) do
-                if type(data.settings[key]) == type(opts[key]) then opts[key] = data.settings[key] end
+                local unchanged = not base or base[key] == nil or base[key] == ShowMixer.data.conf_settings[key]
+                if unchanged and type(data.settings[key]) == type(opts[key]) then opts[key] = data.settings[key] end
             end
         end
         if data.script_stats then
@@ -1345,8 +1361,10 @@ ShowMixer.core.on_file_loaded = function()
             state.episode_history[filepath] = {play_count = 0, last_played = 0}
         end
         
-        -- The skip check needs when it was played before this load, not now.
+        -- The skip check needs when it was played before this load, and how much was watched then.
         local prev_played = state.episode_history[filepath].last_played or 0
+        local h = state.episode_history[filepath]
+        local watched = {watch_time = h.watch_time, duration = h.duration, completion_percentage = h.completion_percentage}
         state.episode_history[filepath].play_count = 
             (state.episode_history[filepath].play_count or 0) + 1
         state.episode_history[filepath].last_played = os.time()
@@ -1373,7 +1391,7 @@ ShowMixer.core.on_file_loaded = function()
         
         if opts.auto_skip_recent then
             -- Checked once, when this file starts playing (the handler is registered once, below).
-            state.skip_pending = {path = filepath, prev_played = prev_played}
+            state.skip_pending = {path = filepath, prev_played = prev_played, watched = watched}
         end
         
         if opts.auto_subtitle then
