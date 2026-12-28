@@ -948,6 +948,43 @@ ShowMixer.data.save_all = function()
     ShowMixer.core.log("info", "Data saved successfully", "DataManager")
 end
 
+-- Keeps only what the script can use from saved or imported data: a hand edit, or a file from another
+-- version, with the wrong kind of value (text for a number, a number for a list) broke every file load.
+ShowMixer.data.clean = function(data)
+    local function numbers(t, keys)
+        for _, k in ipairs(keys) do if t[k] ~= nil and type(t[k]) ~= "number" then t[k] = nil end end
+        return t
+    end
+    local function entries(t, fix)
+        if type(t) ~= "table" then return nil end
+        local out = {}
+        for k, v in pairs(t) do
+            if type(k) == "string" and type(v) == "table" then out[k] = fix(v) end
+        end
+        return out
+    end
+    return {
+        episode_history = entries(data.episode_history, function(h)
+            numbers(h, {"play_count", "last_played", "rating", "last_rated", "watch_time", "duration", "completion_percentage"})
+            if h.tags ~= nil then
+                local tags = {}
+                for _, tag in ipairs(type(h.tags) == "table" and h.tags or {}) do
+                    if type(tag) == "string" then table.insert(tags, tag) end
+                end
+                h.tags = tags
+            end
+            return h
+        end),
+        shows_database = entries(data.shows_database, function(show)
+            if type(show.subtitle_lang) ~= "string" then show.subtitle_lang = nil end
+            return numbers(show, {"subtitle_delay"})
+        end),
+        custom_tags = entries(data.custom_tags, function(tag) numbers(tag, {"count", "created"}); tag.count = tag.count or 0; return tag end),
+        script_stats = type(data.script_stats) == "table" and numbers(data.script_stats, {"shuffle_count", "rating_count", "export_count"}) or nil,
+        settings = type(data.settings) == "table" and data.settings or nil,
+    }
+end
+
 ShowMixer.data.load_all = function()
     local path = ShowMixer.data.paths.settings
     local data = ShowMixer.data.load_json(path)
@@ -966,6 +1003,9 @@ ShowMixer.data.load_all = function()
             or "ShowMixer: data file unreadable, starting fresh (old file kept)"
     end
     if data then
+        local saved = data
+        data = ShowMixer.data.clean(saved)
+        data.conf_settings = saved.conf_settings
         if data.episode_history then
             state.episode_history = data.episode_history
         end
@@ -1146,7 +1186,9 @@ ShowMixer.multishow.distribute_equal = function(episodes)
     end
     
     if #show_keys <= 1 then
-        return ShowMixer.shuffle.smart(episodes)
+        -- One show: shuffle it as with multi-show off (season spread when that's on), so recently
+        -- played files aren't dropped from the playlist here when they wouldn't be there.
+        return opts.season_spread and ShowMixer.shuffle.season_distribute(episodes) or ShowMixer.shuffle.smart(episodes)
     end
     
     local distributed = {}
@@ -1924,6 +1966,7 @@ ShowMixer.import.merge_data = function(import_data, overwrite)
         ShowMixer.core.log("error", "Import validation failed: " .. error_msg, "Import")
         return false
     end
+    import_data = ShowMixer.data.clean(import_data)
     
     ShowMixer.export.create_backup()
     
